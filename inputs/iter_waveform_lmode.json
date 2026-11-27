@@ -16,13 +16,13 @@
     "heat_center": 0.2,
     "heat_width": 0.25,
     "cd_efficiency_20": 0.3,
-    "greenwald_fraction_target": 0.9,
+    "greenwald_fraction_target": 1.0,
     "greenwald_edge_density_fraction": 0.1
   },
   "simulation": {
     "nr": 32,
     "ntheta": 32,
-    "dt": 0.01,
+    "dt": 0.001,
     "end_time_s": 60.0,
     "equilibrium_skip_steps": 1000000,
     "source_skip_steps": 1,
@@ -31,15 +31,16 @@
     "equilibrium_model": "geqdsk_prescribed",
     "geqdsk_path": "ITERbaseline.eqdsk",
     "current_evolution_model": "psi_diffusion",
-    "density_evolution_model": "greenwald_rescale_initial_shape",
+    "density_evolution_model": "greenwald_feedback",
     "greenwald_tanh_core_factor": 1.2,
-    "transport_model": "tglfnn_jax",
+    "transport_model": "fusion_surrogates",
     "neoclassical_transport_model": "neonn_jax",
-    "pedestal_model": "eped1_nn_jax",
+    "pedestal_model": "alpha_critical",
     "pedestal_enforcement": "tanh_underlay",
     "pedestal_lh_threshold_model": "delabie",
-    "initial_beta_N_target": 0.5,
-    "initial_profile_model": "h_mode"
+    "initial_beta_N_target": 0.1,
+    "initial_profile_model": "h_mode",
+    "density_average_basis": "line"
   },
   "waveform": {
     "name": "iter_like_from_input_file",
@@ -81,8 +82,8 @@
   "optimization": {
     "n_iter": 5,
     "gradient_mode": "autodiff",
-    "ad_smooth_mode": true,
-    "learning_rate": 1.0,
+    "ad_smooth_mode": false,
+    "learning_rate": 2.0,
     "objective": [
       "Qfinal",
       "Pfusfinal" 
@@ -122,6 +123,6 @@
     "smoothness_weight": 0.0,
     "slew_weight": 0.0,
     "max_grad_norm": 10.0,
-    "max_update_norm": 0.75
+    "max_update_norm": 0.0
   }
 }

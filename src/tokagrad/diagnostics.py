@@ -10,11 +10,13 @@ TokaGrad conventions and are not part of the original empirical limits.
 """
 
 import jax.numpy as jnp
-from .grid import make_grid_from_config, infer_rho_faces, axis_extrapolated_value, axis_augmented_profile, axis_augmented_volume_element, axis_augmented_volume_element_from_dV_drho
+from .grid import make_grid_from_config, axis_extrapolated_value, axis_augmented_profile, axis_augmented_volume_element, axis_augmented_volume_element_from_dV_drho
+from .density import line_average_profile, resolve_density_average_basis
 from .equilibrium import solve_fixed_boundary_equilibrium
 from .heating import total_heating_sources, fusion_power_density_DT_MW_m3
 from .current import effective_current_drive_fraction
 from .pedestal import pedestal_diagnostics, martin_lh_threshold_power_MW, delabie_lh_threshold_power_MW, lh_transition_gate
+from .lh_power import lh_effective_power_MW
 from .current import (
     q_profile,
     neoclassical_resistivity,
@@ -38,17 +40,9 @@ def volume_average_axis_augmented(y, rho, machine, dV_drho=None):
     return jnp.sum(y_aug * dV) / (jnp.sum(dV) + 1e-12)
 
 
-def line_average_profile(y, rho):
-    """Center-chord radial line average, matching solver feedback convention."""
-    rho_f = infer_rho_faces(rho)
-    drho = rho_f[1:] - rho_f[:-1]
-    return jnp.sum(y * drho) / (jnp.sum(drho) + 1.0e-12)
-
-
 def density_average_for_greenwald_metric(y, rho, machine, sim, dV_drho=None):
     """Density average used for the public ``greenwald_fraction`` diagnostic."""
-    basis = str(getattr(sim, "greenwald_feedback_average_basis", "volume")).lower()
-    if basis in ("line", "line_average", "line-averaged", "chord", "chord_average"):
+    if resolve_density_average_basis(sim, greenwald=True) == "line":
         return line_average_profile(y, rho)
     return volume_average_axis_augmented(y, rho, machine, dV_drho=dV_drho)
 
@@ -214,14 +208,16 @@ def compute_diagnostics(
     #Q_ext = P_fus / (P_aux_abs + 1.0e-12)
     Q_ext = P_fus / (actuator.P_aux_MW + 1.0e-12)
     P_abs = P_aux_abs + P_ohm + P_alpha
-    if sim.pedestal_lh_power_basis == "absorbed_heating":
-        P_lh_eff = P_abs
+    dWth_dt = state.dWth_dt_MW
+    P_lh_eff = lh_effective_power_MW(P_abs, P_rad, sim, dWth_dt)
+    if resolve_density_average_basis(sim) == "line":
+        nbar_lh_1e20 = line_average_profile(state.ne20, rho)
     else:
-        P_lh_eff = jnp.maximum(P_abs - P_rad, 0.0)
+        nbar_lh_1e20 = volume_average_axis_augmented(state.ne20, rho, machine, dV_drho=dV_diag)
     if sim.pedestal_lh_threshold_model == "delabie":
-        P_LH = delabie_lh_threshold_power_MW(volume_average_axis_augmented(state.ne20, rho, machine, dV_drho=dV_diag), machine, sim)
+        P_LH = delabie_lh_threshold_power_MW(nbar_lh_1e20, machine, sim)
     else:
-        P_LH = martin_lh_threshold_power_MW(volume_average_axis_augmented(state.ne20, rho, machine, dV_drho=dV_diag), machine, sim)
+        P_LH = martin_lh_threshold_power_MW(nbar_lh_1e20, machine, sim)
     ped_lh_gate = lh_transition_gate(P_lh_eff, P_LH, sim)
 
     # Equilibrium is needed both for optional equilibrium diagnostics and
@@ -282,6 +278,9 @@ def compute_diagnostics(
         "P_ohmic_MW": P_ohm,
         "P_alpha_MW": P_alpha,
         "P_abs_for_lh_MW": P_abs,
+        "dWth_dt_MW": dWth_dt,
+        # Signed transient balance, before the nonnegative L-H-power floor.
+        "P_LH_balance_raw_MW": P_abs - P_rad - dWth_dt,
         "P_LH_eff_MW": P_lh_eff,
         "P_LH_Martin_MW": P_LH,
         "ped_lh_gate": ped_lh_gate,

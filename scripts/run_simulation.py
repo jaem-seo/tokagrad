@@ -125,6 +125,7 @@ def _state_at_history(state0, final_state, hist, idx: int):
         states.psi_edge[idx - 1],
         states.Phi_b_prev[idx - 1],
         states.dV_drho_prev[idx - 1],
+        states.dWth_dt_MW[idx - 1],
     )
 
 
@@ -570,6 +571,10 @@ def _stack_waveform_state_history(state0, wf_hist, sim):
             [_np(state0.dV_drho_prev)[None, :], _np(states.dV_drho_prev)],
             axis=0,
         ),
+        "dWth_dt_MW": np.concatenate([
+            np.asarray(_np(state0.dWth_dt_MW)).reshape(1),
+            np.asarray(_np(states.dWth_dt_MW)).reshape(-1),
+        ]),
     }
     return times, arr
     
@@ -584,6 +589,8 @@ def _state_from_arrays(arr, idx):
         np.asarray(arr["Phi_b_prev"])[idx],
         np.asarray(arr["dV_drho_prev"])[idx]
         if "dV_drho_prev" in arr else jnp.asarray(0.0),
+        np.asarray(arr["dWth_dt_MW"])[idx]
+        if "dWth_dt_MW" in arr else jnp.asarray(0.0),
     )
 
 
@@ -1202,7 +1209,7 @@ def _run_waveform(machine, actuator, sim, waveform):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Run a TokaGrad simulation selected by an input JSON file.")
-    p.add_argument("--input-file", default="", help="Input JSON. If omitted, inputs/iter_flattop_tglfnn.json is used when available.")
+    p.add_argument("--input-file", default="", help="Input JSON. If omitted, inputs/waveform_iter_like.json is used when available.")
     p.add_argument("--save-figure", default="", help="Output PNG/PDF path. Default: outputs/<input_file_stem>.png.")
     p.add_argument("--no-show", action="store_true", help="Do not call plt.show().")
     p.add_argument("--no-plot", action="store_true", help="Run simulation and diagnostics only; skip plotting.")

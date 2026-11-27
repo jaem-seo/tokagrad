@@ -39,6 +39,7 @@ from .waveforms import (
 )
 
 from .solver import greenwald_target_density_1e20
+from .density import resolve_density_average_basis
 
 from .zero_d import zero_d_enabled, ipb98y2_tau_E
 
@@ -174,7 +175,10 @@ def _update_simulation(sim: SimulationConfig, updates: Mapping[str, Any], base_d
             out[key] = _resolve_path(str(val), base_dir)
         else:
             out[key] = val
-    return replace(sim, **out) if out else sim
+    updated = replace(sim, **out) if out else sim
+    resolve_density_average_basis(updated)
+    resolve_density_average_basis(updated, greenwald=True)
+    return updated
 
 
 def _geqdsk_boundary_machine_updates(sim: SimulationConfig) -> dict[str, float]:

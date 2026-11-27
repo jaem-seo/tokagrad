@@ -11,6 +11,43 @@ control closures rather than a predictive density-limit model.
 from __future__ import annotations
 
 import jax.numpy as jnp
+from .grid import infer_rho_faces
+
+
+def resolve_density_average_basis(sim=None, *, greenwald=False):
+    """Select the density convention without changing legacy configurations.
+
+    Explicit ``line``/``volume`` choices apply to all global density closures.
+    ``legacy`` keeps volume-based scalings/initialization/rescaling and honors
+    the older feedback-only switch for Greenwald controllers and diagnostics.
+    These are static configuration choices, not data-dependent JAX branches.
+    """
+    basis = str(getattr(sim, "density_average_basis", "legacy")).lower()
+    if basis == "legacy":
+        if not greenwald:
+            return "volume"
+        basis = str(getattr(sim, "greenwald_feedback_average_basis", "volume")).lower()
+        option = "greenwald_feedback_average_basis"
+    else:
+        option = "density_average_basis"
+    if basis in ("volume", "vol", "volume_average", "volume-averaged"):
+        return "volume"
+    if basis in ("line", "line_average", "line-averaged", "chord", "chord_average"):
+        return "line"
+    choices = "'legacy', 'volume', or 'line'" if option == "density_average_basis" else "'volume' or 'line'"
+    raise ValueError(f"Unknown {option}={basis!r}. Use {choices}.")
+
+
+def line_average_profile(y, rho):
+    """Radial center-chord approximation, sum(y_i*d_rho_i)/sum(d_rho_i).
+
+    This is a JAX-differentiable integral in normalized radius, not an actual
+    geometry-dependent chord integral through an EQDSK equilibrium. In general
+    rho=sqrt(psi_N) is not proportional to physical distance along a chord.
+    """
+    rho_f = infer_rho_faces(rho)
+    drho = rho_f[1:] - rho_f[:-1]
+    return jnp.sum(y * drho) / (jnp.sum(drho) + 1.0e-12)
 
 
 def greenwald_density_1e20(machine):

@@ -65,11 +65,11 @@ the dimensionality and whether the run uses fixed actuators or waveforms.
 ```bash
 # Fixed-actuator 1.5D simulation
 python scripts/run_simulation.py \
-  --input-file inputs/iter_flattop_tglfnn.json
+  --input-file inputs/iter_flattop_qlknn.json
 
 # Time-dependent 1.5D simulation
 python scripts/run_simulation.py \
-  --input-file inputs/iter_waveform_transition.json
+  --input-file inputs/iter_waveform_qlknn.json
 
 # Fast 0.5D simulation
 python scripts/run_simulation.py \
@@ -83,7 +83,7 @@ Useful command-line overrides include:
 
 ```bash
 python scripts/run_simulation.py \
-  --input-file inputs/iter_flattop_tglfnn.json \
+  --input-file inputs/iter_flattop_qlknn.json \
   --nr 32 --ntheta 32 --dt 1e-3 --end-time 10 \
   --save-results \
   --save-result-times "0.0, 5.0, 10.0" \
@@ -100,7 +100,7 @@ without slider/button widgets:
 
 ```bash
 python scripts/run_simulation.py \
-  --input-file inputs/iter_flattop_tglfnn.json \
+  --input-file inputs/iter_flattop_qlknn.json \
   --simple-final-plot
 ```
 
@@ -114,11 +114,11 @@ python scripts/run_optimization.py
 
 # Explicit scalar-control case
 python scripts/run_optimization.py \
-  --input-file inputs/iter_flattop_tglfnn.json
+  --input-file inputs/iter_flattop_qlknn.json
 
 # Waveform-control optimization
 python scripts/run_optimization.py \
-  --input-file inputs/iter_waveform_transition.json
+  --input-file inputs/iter_waveform_qlknn.json
 
 # Reactor design optimization
 python scripts/run_optimization.py \

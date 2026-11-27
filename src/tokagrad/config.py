@@ -61,7 +61,7 @@ class ActuatorConfig:
     greenwald_fraction_target: float = 0.9
     # Target Greenwald fraction f_G = <n_e>/n_G.
     greenwald_edge_density_fraction: float = 0.1
-    # Edge density as a fraction of target volume-averaged Greenwald density.
+    # Edge density as a fraction of the target density in the selected convention.
     edge_Te_keV: float = 0.25
     # Fixed electron temperature boundary value at the edge [keV].
     edge_Ti_keV: float = 0.25
@@ -155,12 +155,15 @@ class SimulationConfig:
     newton_jacobian_regularization: float = 1.0e-6
     # Diagonal regularization added to the profile fixed-point Jacobian in Newton mode.
     density_evolution_model: str = "greenwald_feedback"
-    # Density model: "diffusive", "fixed_initial", "reflective", "greenwald_feedback",
+    # Density model: "diffusive", "fixed_initial", "fixed_profile", "reflective", "greenwald_feedback",
     # "greenwald_feedback_source", "greenwald_rescale_initial_shape", 
     # or "greenwald_rescale_tanh".
     # The rescale modes bypass particle diffusion and enforce the target Greenwald
     # fraction using either the initial density shape or a pedestal-width-aware
     # tanh+core density shape.
+    # "fixed_profile" preserves the supplied state0.ne20 exactly (including
+    # through pedestal projection), for measured-density temperature prediction.
+    # "fixed_initial" instead reconstructs the configured analytic initial profile.
     freeze_temperature_profiles: bool = False
     # If true, Te and Ti are reset to their initial profiles after each step.
     differentiable_smooth_mode: bool = False
@@ -197,10 +200,19 @@ class SimulationConfig:
     # selected pedestal model is "none" or cannot provide a width.
     density_feedback_tau: float = 1.0e-3
     # Global particle feedback time [s] for greenwald_feedback mode.
+    density_average_basis: str = "legacy"
+    # Global density convention: "line" uses int_0^1 ne(rho) d rho for initial
+    # profiles, Greenwald rescaling/feedback/metrics, L-H thresholds and 0D
+    # confinement scalings. "volume" selects volume averages in those paths.
+    # "legacy" preserves old behavior (volume, except the feedback-only switch
+    # below). No geometry-dependent chord integration is performed. Local
+    # densities (including EPED1-NN ne_ped) and energy/pressure volume integrals
+    # are not replaced by an average density.
     greenwald_feedback_average_basis: str = "volume"
     # Density average used by greenwald_feedback. "volume" uses the current
     # volume-weighted average; "line" uses a center-chord radial line average
-    # int_0^1 n(rho) d rho.  The target density is still f_G*n_G.
+    # int_0^1 n(rho) d rho. The target density is still f_G*n_G. Only consulted
+    # when density_average_basis="legacy"; explicit global choices override it.
     density_feedback_method: str = "implicit_source"
     # Greenwald feedback implementation. "implicit_source" injects the feedback
     # as a source in the density solve itself, avoiding both post-step edge
@@ -506,6 +518,8 @@ class SimulationConfig:
     # If not "none", switch pedestal source/projection on only when P_sep exceeds L-H threshold.
     pedestal_lh_power_basis: str = "net_separatrix"
     # Power basis: "net_separatrix" = Paux+Pohm+Palpha-Prad, "absorbed_heating" = Paux+Pohm+Palpha.
+    # "net_separatrix_dwdt" subtracts the signed backward dWth/dt from the
+    # previous accepted physical step.  Initially dWth/dt=0 (no prior interval).
     pedestal_lh_threshold_scale: float = 1.0
     # Multiplier applied to Martin L-H threshold.
     pedestal_lh_margin: float = 0.01

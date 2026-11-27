@@ -36,7 +36,8 @@ from .solver import (
 )
 from .current import psi_inductive_update
 from .waveforms import apply_waveform_controls
-from .density import target_nbar20, target_edge_ne20
+from .density import target_nbar20, target_edge_ne20, line_average_profile, resolve_density_average_basis
+from .lh_power import lh_effective_power_MW, update_thermal_energy_rate
 
 
 def zero_d_enabled(sim: SimulationConfig) -> bool:
@@ -50,7 +51,8 @@ def ipb98y2_tau_E(machine: MachineConfig, nbar20, P_loss_MW, sim: SimulationConf
     Reference: [ITER Physics Basis Editors, Nucl. Fusion 39, 2175 (1999)].
 
     tau_E = 0.0562 Ip^0.93 Bt^0.15 n19^0.41 P^-0.69 R^1.97 eps^0.58 kappa^0.78 M^0.19 H
-    with Ip in MA, Bt in T, n19 in 1e19 m^-3, P in MW.
+    with Ip in MA, Bt in T, n19 in 1e19 m^-3, P in MW. Profile callers
+    select the density average with ``sim.density_average_basis``.
     """
     H = 1.0 if sim is None else getattr(sim, "zero_d_H_factor", 1.0)
     Ip_MA = jnp.maximum(machine.Ip / 1.0e6, 0.05)
@@ -77,6 +79,7 @@ def iter89p_tau_E(machine: MachineConfig, nbar20, P_loss_MW, sim: SimulationConf
         tau_E = 0.038 Ip^0.85 R^1.5 eps^0.3 kappa^0.5 n19^0.1 Bt^0.2 M^0.5 P^-0.5 L
 
     with Ip in MA, R/a in m, n19 in 1e19 m^-3, Bt in T, P in MW.
+    Profile callers select the density average with ``sim.density_average_basis``.
     The optional ``zero_d_L_factor`` is kept separate from the H-mode H98 factor.
     """
     L = 1.0 if sim is None else getattr(sim, "zero_d_L_factor", 1.0)
@@ -104,16 +107,8 @@ def zero_d_lh_gate_from_heat_diag(rho, state: PlasmaState, machine: MachineConfi
     P_alpha = pint("Palpha_e") + pint("Palpha_i")
     P_rad = pint("Prad_e")
     P_abs = P_aux + P_ohm + P_alpha
-    if sim.pedestal_lh_power_basis == "absorbed_heating":
-        P_eff = P_abs
-    elif sim.pedestal_lh_power_basis == "net_separatrix":
-        P_eff = jnp.maximum(P_abs - P_rad, 0.0)
-    else:
-        raise ValueError(
-            f"Unknown pedestal_lh_power_basis={sim.pedestal_lh_power_basis!r}. "
-            'Use "net_separatrix" or "absorbed_heating".'
-        )
-    nbar20 = _volume_average(rho, state.ne20, machine, dV_drho=dV_drho)
+    P_eff = lh_effective_power_MW(P_abs, P_rad, sim, state.dWth_dt_MW)
+    nbar20 = _density_average(rho, state.ne20, machine, sim, dV_drho=dV_drho)
     if sim.pedestal_lh_threshold_model == "delabie":
         P_LH = delabie_lh_threshold_power_MW(nbar20, machine, sim)
     else:
@@ -127,7 +122,7 @@ def _lmode_density_profile(rho, machine: MachineConfig, actuator: ActuatorConfig
     target = target_nbar20(machine, actuator, sim)
     edge = target_edge_ne20(machine, actuator, sim)
     excess_shape = jnp.maximum(1.0 - rho**2, 0.0) ** 0.45
-    avg_excess = _volume_average(rho, excess_shape, machine, dV_drho=dV_drho)
+    avg_excess = _density_average(rho, excess_shape, machine, sim, dV_drho=dV_drho)
     amp = jnp.maximum((target - edge) / (avg_excess + 1.0e-12), 0.0)
     return jnp.maximum(edge + amp * excess_shape, 1.0e-5)
 
@@ -150,6 +145,13 @@ def _volume_average(rho, y, machine, dV_drho=None):
     _, y_aug = axis_augmented_profile(rho, y)
     dV = _axis_dV(rho, machine, dV_drho=dV_drho)
     return jnp.sum(y_aug * dV) / (jnp.sum(dV) + 1e-12)
+
+
+def _density_average(rho, y, machine, sim, dV_drho=None):
+    """Density input to empirical closures; energy integrals remain volumetric."""
+    if resolve_density_average_basis(sim) == "line":
+        return line_average_profile(y, rho)
+    return _volume_average(rho, y, machine, dV_drho=dV_drho)
 
 
 def _thermal_energy_from_T(rho, ne20, T_keV, machine, dV_drho=None):
@@ -223,6 +225,7 @@ def reconstruct_profile_from_Wth(Wth_MJ, machine: MachineConfig, actuator: Actua
     dummy = PlasmaState(
         Te0, Ti0, ne0, prev_state.psi_ind, prev_state.psi_edge,
         prev_state.Phi_b_prev, prev_state.dV_drho_prev,
+        prev_state.dWth_dt_MW,
     )
     eq_dummy = solve_fixed_boundary_equilibrium(dummy, machine, actuator, sim)
 
@@ -238,6 +241,7 @@ def reconstruct_profile_from_Wth(Wth_MJ, machine: MachineConfig, actuator: Actua
     dummy_n = PlasmaState(
         Te0, Ti0, ne20, prev_state.psi_ind, prev_state.psi_edge,
         prev_state.Phi_b_prev, prev_state.dV_drho_prev,
+        prev_state.dWth_dt_MW,
     )
     eq_n = solve_fixed_boundary_equilibrium(dummy_n, machine, actuator, sim)
     _Se_gate, _Si_gate, heat_gate = total_heating_sources(rho, dummy_n, machine, actuator, sim, eq=eq_n)
@@ -248,6 +252,7 @@ def reconstruct_profile_from_Wth(Wth_MJ, machine: MachineConfig, actuator: Actua
     dummy_n = PlasmaState(
         Te0, Ti0, ne20, prev_state.psi_ind, prev_state.psi_edge,
         prev_state.Phi_b_prev, prev_state.dV_drho_prev,
+        prev_state.dWth_dt_MW,
     )
     eq_n = solve_fixed_boundary_equilibrium(dummy_n, machine, actuator, sim)
     beta_N = beta_normalized_total(dummy_n, machine, actuator, sim, eq=eq_n)
@@ -275,6 +280,7 @@ def reconstruct_profile_from_Wth(Wth_MJ, machine: MachineConfig, actuator: Actua
     tmp = PlasmaState(
         T, T, ne20, prev_state.psi_ind, prev_state.psi_edge,
         prev_state.Phi_b_prev, prev_state.dV_drho_prev,
+        prev_state.dWth_dt_MW,
     )
     if not getattr(sim, "zero_d_reconstruct_current", True):
         # Fastest 0.5D mode: update only W/Te/Ti/ne and retain the previous
@@ -283,12 +289,13 @@ def reconstruct_profile_from_Wth(Wth_MJ, machine: MachineConfig, actuator: Actua
         return PlasmaState(
             T, T, ne20, prev_state.psi_ind, prev_state.psi_edge,
             eq_n.Phi_b, eq_n.dV_drho,
+            prev_state.dWth_dt_MW,
         )
     eq = solve_fixed_boundary_equilibrium(tmp, machine, actuator, sim)
     psi_ind, psi_edge = psi_inductive_update(rho, tmp, T, T, ne20, machine, actuator, sim, eq=eq)
-    tmp2 = PlasmaState(T, T, ne20, psi_ind, psi_edge, eq.Phi_b, eq.dV_drho)
+    tmp2 = PlasmaState(T, T, ne20, psi_ind, psi_edge, eq.Phi_b, eq.dV_drho, prev_state.dWth_dt_MW)
     eq2 = solve_fixed_boundary_equilibrium(tmp2, machine, actuator, sim)
-    return PlasmaState(T, T, ne20, psi_ind, psi_edge, eq2.Phi_b, eq2.dV_drho)
+    return PlasmaState(T, T, ne20, psi_ind, psi_edge, eq2.Phi_b, eq2.dV_drho, prev_state.dWth_dt_MW)
 
 
 def zero_d_powers(state: PlasmaState, machine: MachineConfig, actuator: ActuatorConfig, sim: SimulationConfig, eq=None):
@@ -303,7 +310,7 @@ def zero_d_powers(state: PlasmaState, machine: MachineConfig, actuator: Actuator
     P_alpha = pint("Palpha_e") + pint("Palpha_i")
     P_rad = pint("Prad_e")
     P_heat = P_aux + P_ohm + P_alpha
-    nbar20 = _volume_average(rho, state.ne20, machine, dV_drho=dV_drho)
+    nbar20 = _density_average(rho, state.ne20, machine, sim, dV_drho=dV_drho)
     P_loss = jnp.maximum(P_heat - P_rad, 0.05)
     tau_H = ipb98y2_tau_E(machine, nbar20, P_loss, sim)
     tau_L = iter89p_tau_E(machine, nbar20, P_loss, sim)
@@ -358,7 +365,11 @@ def zero_d_step_with_dt(state: PlasmaState, machine: MachineConfig, actuator: Ac
     W_ss = tau * P_net
     W_new = a * W + (1.0 - a) * W_ss
     W_new = jnp.maximum(W_new, 1.0e-6)
-    return reconstruct_profile_from_Wth(W_new, machine, actuator, sim, prev_state=state), dt_eff
+    new_state = reconstruct_profile_from_Wth(W_new, machine, actuator, sim, prev_state=state)
+    # Use the accepted reconstructed/clipped profiles, not merely W_new: profile
+    # floors/ceilings can make their actual thermal energy differ from its target.
+    new_state = update_thermal_energy_rate(state, new_state, machine, sim, dt_eff)
+    return new_state, dt_eff
 
 
 def initial_state_0d(machine: MachineConfig, actuator: ActuatorConfig, sim: SimulationConfig):
@@ -396,15 +407,7 @@ def simulate_0d(machine: MachineConfig, actuator: ActuatorConfig, sim: Simulatio
         states.append(state)
         dts.append(dt_eff)
     if states:
-        states_hist = PlasmaState(
-            jnp.stack([s.Te for s in states]),
-            jnp.stack([s.Ti for s in states]),
-            jnp.stack([s.ne20 for s in states]),
-            jnp.stack([s.psi_ind for s in states]),
-            jnp.stack([s.psi_edge for s in states]),
-            jnp.stack([s.Phi_b_prev for s in states]),
-            jnp.stack([s.dV_drho_prev for s in states]),
-        )
+        states_hist = jax.tree_util.tree_map(lambda *values: jnp.stack(values), *states)
         dt_hist = jnp.stack(dts)
     else:
         states_hist = PlasmaState(*(jnp.expand_dims(x, 0) for x in state0))
@@ -497,15 +500,7 @@ def simulate_waveform_0d(machine: MachineConfig, actuator: ActuatorConfig, sim: 
     if samples:
         states = [x[0] for x in samples]
         hist = {
-            "states": PlasmaState(
-                jnp.stack([s.Te for s in states]),
-                jnp.stack([s.Ti for s in states]),
-                jnp.stack([s.ne20 for s in states]),
-                jnp.stack([s.psi_ind for s in states]),
-                jnp.stack([s.psi_edge for s in states]),
-                jnp.stack([s.Phi_b_prev for s in states]),
-                jnp.stack([s.dV_drho_prev for s in states]),
-            ),
+            "states": jax.tree_util.tree_map(lambda *values: jnp.stack(values), *states),
             "time": jnp.stack([x[1] for x in samples]),
             "time_sample": jnp.stack([x[2] for x in samples]),
             "dt_eff_s": jnp.stack([x[3] for x in samples]),

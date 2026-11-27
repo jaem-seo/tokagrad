@@ -11,7 +11,12 @@ they are not solutions of transport or equilibrium equations.
 import jax.numpy as jnp
 from typing import NamedTuple
 from .current import initial_psi_from_total_current, initial_psi_iter_hmode
-from .density import target_nbar20 as _target_nbar20_helper, target_edge_ne20 as _target_edge_ne20_helper
+from .density import (
+    target_nbar20 as _target_nbar20_helper,
+    target_edge_ne20 as _target_edge_ne20_helper,
+    resolve_density_average_basis,
+    line_average_profile,
+)
 
 MU0 = 4.0e-7 * jnp.pi
 KEV_TO_J = 1.602176634e-16
@@ -26,6 +31,9 @@ class PlasmaState(NamedTuple):
     # Reduced toroidal flux at the previous step, used to estimate Phi_dot/Phi.
     dV_drho_prev: jnp.ndarray = jnp.asarray(0.0)
     # Previous-step V'(rho) [m^3], required by conservative n and n*T transients.
+    dWth_dt_MW: jnp.ndarray = jnp.asarray(0.0)
+    # Backward thermal-energy rate over the last accepted physical step [MJ/s].
+    # Used only by net_separatrix_dwdt; initially zero (no preceding interval).
 
 def parabolic_profile(rho, core, edge, alpha=1.6):
     return edge + (core - edge) * (1.0 - rho**2) ** alpha
@@ -147,7 +155,11 @@ def _rescale_density_shape_to_greenwald(rho, base_ne20, machine, actuator, sim):
     # last cell as the edge makes the excess almost vanish and causes a large
     # artificial density amplification.
     excess = jnp.maximum(base_ne20 - edge_tgt, 0.0)
-    avg_excess = _weighted_avg(excess, rho)
+    avg_excess = (
+        line_average_profile(excess, rho)
+        if resolve_density_average_basis(sim) == "line"
+        else _weighted_avg(excess, rho)
+    )
     amp = jnp.maximum((nbar_tgt - edge_tgt) / (avg_excess + 1.0e-12), 0.0)
     return jnp.maximum(edge_tgt + amp * excess, 1.0e-5)
 
@@ -190,7 +202,7 @@ def make_iter_hmode_initial_profiles(rho, actuator, machine, sim=None):
     """ITER-H-mode-like initial profiles, rescaled to the supplied machine.
 
     The base shape is ITER-like, but if sim.derive_density_from_greenwald=True
-    the density amplitude is rescaled so the volume-averaged density satisfies
+    the density amplitude is rescaled so the selected average density satisfies
     the requested Greenwald fraction for the current machine Ip and minor radius.
     If sim.initial_temperature_rescale_to_beta_N=True, Te/Ti excess above edge is
     also rescaled to keep the requested beta_N approximately fixed.  This makes

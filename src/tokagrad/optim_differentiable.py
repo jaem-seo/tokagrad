@@ -333,8 +333,11 @@ def evaluate_constraints(metrics, constraints=DEFAULT_CONSTRAINTS, smooth_width=
             details[f"constraint_{name}_missing"] = jnp.asarray(1.0)
             continue
         kind = c.get("kind", "lower")
-        threshold = jnp.asarray(c["value"], dtype=jnp.float32)
-        weight = jnp.asarray(c.get("weight", 1.0), dtype=jnp.float32)
+        metric_dtype = jnp.asarray(metrics[name]).dtype
+        if not jnp.issubdtype(metric_dtype, jnp.floating):
+            metric_dtype = jnp.asarray(0.0).dtype
+        threshold = jnp.asarray(c["value"], dtype=metric_dtype)
+        weight = jnp.asarray(c.get("weight", 1.0), dtype=metric_dtype)
         raw = constraint_violation(metrics[name], kind, threshold)
         viol = smooth_relu(raw, smooth_width)
         pen = weight * viol**2
@@ -425,11 +428,14 @@ def _objective_metric_name(name, *, waveform=False):
 
 
 def _weighted_objective_from_metrics(metrics, objective, objective_weights=None, *, waveform=False):
-    value = jnp.asarray(0.0, dtype=jnp.float32)
+    value = 0.0
     details = {}
     for name, weight in _parse_objective_terms(objective, objective_weights):
         metric_name = _objective_metric_name(name, waveform=waveform)
-        term = jnp.asarray(weight, dtype=jnp.float32) * metrics[metric_name]
+        metric_dtype = jnp.asarray(metrics[metric_name]).dtype
+        if not jnp.issubdtype(metric_dtype, jnp.floating):
+            metric_dtype = jnp.asarray(0.0).dtype
+        term = jnp.asarray(weight, dtype=metric_dtype) * metrics[metric_name]
         value = value + term
         details[f"objective_term_{metric_name}"] = term
     details["objective_performance"] = value
@@ -576,13 +582,13 @@ def finite_difference_gradient_z(
     objective_weights=None,
 ):
     """Central finite-difference gradient in unconstrained z-space."""
-    z = jnp.asarray(z, dtype=jnp.float32)
+    z = jnp.asarray(z)
     y0, metrics0 = pytree_objective_from_z(
         z, objective, base_machine, base_actuator, base_sim, bounds, names,
         constraints, constraint_smooth_width, objective_weights
     )
     grads = []
-    eye = jnp.eye(z.size, dtype=jnp.float32)
+    eye = jnp.eye(z.size, dtype=z.dtype)
     for i in range(z.size):
         yp, _ = pytree_objective_from_z(
             z + eps * eye[i], objective, base_machine, base_actuator, base_sim, bounds, names,
@@ -607,10 +613,32 @@ def _adam_fallback_update(grad, m, v, t, learning_rate=1.0e-2, b1=0.9, b2=0.999,
 
 
 def _array_global_norm(x):
-    """Finite global norm for optimizer diagnostics/clipping."""
-    x = jnp.asarray(x, dtype=jnp.float32)
+    """Scaled Euclidean norm, preserving precision and avoiding square overflow."""
+    x = jnp.asarray(x)
+    if not jnp.issubdtype(x.dtype, jnp.floating):
+        x = x.astype(jnp.asarray(0.0).dtype)
     xf = jnp.where(jnp.isfinite(x), x, 0.0)
-    return jnp.sqrt(jnp.sum(xf * xf) + 1.0e-30)
+    magnitude = jnp.max(jnp.abs(xf), initial=0.0)
+    safe_magnitude = jnp.where(magnitude > 0.0, magnitude, 1.0)
+    scaled_norm = jnp.sqrt(jnp.sum((xf / safe_magnitude) ** 2))
+    # hypot preserves the previous tiny norm floor without squaring a huge norm.
+    return jnp.hypot(magnitude * scaled_norm, jnp.asarray(1.0e-15, dtype=x.dtype))
+
+
+def _clip_finite_array_norm(x, norm, maximum):
+    """Equivalent norm clipping without forming overflow-prone squared values.
+
+    Normalize first, then restore the desired norm.  This also handles a true
+    norm beyond the dtype range when all individual components remain finite.
+    """
+    magnitude = jnp.max(jnp.abs(x), initial=0.0)
+    safe_magnitude = jnp.where(magnitude > 0.0, magnitude, 1.0)
+    scaled = x / safe_magnitude
+    scaled_norm = jnp.sqrt(jnp.sum(scaled**2))
+    unit = scaled / jnp.maximum(scaled_norm, 1.0)
+    threshold = jnp.asarray(maximum, dtype=x.dtype)
+    clipped = jnp.where(norm > threshold, unit * threshold, x)
+    return clipped, bool(norm > threshold)
 
 
 def _sanitize_and_clip_gradient(
@@ -634,9 +662,7 @@ def _sanitize_and_clip_gradient(
     norm_before = _array_global_norm(grad)
     applied_clip = False
     if max_grad_norm is not None and max_grad_norm > 0.0:
-        scale = jnp.minimum(1.0, jnp.asarray(max_grad_norm, dtype=grad.dtype) / (norm_before + 1.0e-12))
-        applied_clip = bool(float(scale) < 0.999999)
-        grad = grad * scale
+        grad, applied_clip = _clip_finite_array_norm(grad, norm_before, max_grad_norm)
     norm_after = _array_global_norm(grad)
     return grad, {
         "grad_finite": finite,
@@ -653,12 +679,12 @@ def _clip_update_delta(z_old, z_new, max_update_norm: float | None = None):
         return z_new, {"update_norm_before_clip": _array_global_norm(z_new - z_old), "update_norm": _array_global_norm(z_new - z_old), "update_clip_applied": False}
     delta = z_new - z_old
     norm_before = _array_global_norm(delta)
-    scale = jnp.minimum(1.0, jnp.asarray(max_update_norm, dtype=delta.dtype) / (norm_before + 1.0e-12))
-    clipped = z_old + delta * scale
+    clipped_delta, applied_clip = _clip_finite_array_norm(delta, norm_before, max_update_norm)
+    clipped = z_old + clipped_delta
     return clipped, {
         "update_norm_before_clip": norm_before,
         "update_norm": _array_global_norm(clipped - z_old),
-        "update_clip_applied": bool(float(scale) < 0.999999),
+        "update_clip_applied": applied_clip,
     }
 
 
@@ -938,7 +964,7 @@ def waveform_objective_from_z(
     smoothness/slew.
     """
     from .waveforms import apply_waveform_controls
-    from .solver import initial_state, step
+    from .solver import initial_state, step, _skip_enabled, initialize_step_cache, step_cached
     from .zero_d import zero_d_enabled, initial_state_0d, zero_d_step_with_dt
 
     if base_machine is None:
@@ -967,6 +993,11 @@ def waveform_objective_from_z(
     state = initial_state_0d(m0, a0, base_sim) if zero_d_enabled(base_sim) else initial_state(m0, a0, base_sim)
 
     is_zero_d = zero_d_enabled(base_sim)
+    # Match the forward waveform simulator's configured submodel cadences.
+    # In particular, a transient L-H gate must use the same pedestal refresh
+    # times during optimization and when the optimized scenario is replayed.
+    use_cache = (not is_zero_d) and _skip_enabled(base_sim)
+    cache = initialize_step_cache(state, m0, a0, base_sim) if use_cache else None
     needs_time_integrals = _waveform_objective_needs_time_integrals(objective, objective_weights)
     constraint_mode = _normalize_waveform_constraint_mode(
         waveform_constraint_mode, needs_time_integrals=needs_time_integrals
@@ -977,15 +1008,24 @@ def waveform_objective_from_z(
     zero = jnp.asarray(0.0, dtype=jnp.float32)
 
     def body(carry, i):
-        state_i, t_i, P_fus_int_i, P_aux_int_i, constraint_penalty_int_i, last_Q_i, last_sample_t_i = carry
+        state_i, cache_i, t_i, P_fus_int_i, P_aux_int_i, constraint_penalty_int_i, last_Q_i, last_sample_t_i = carry
         # Sample the optimized control waveform on the actual simulation grid.
         # For 0.5D, the physical grid is the accumulated adaptive dt_eff, not
         # simply i*sim.dt.  For 1.5D, dt_eff == sim.dt.
-        mt, at = apply_waveform_controls(base_machine, base_actuator, waveform, t_i)
+        # Repeated float32 time accumulation can cross a step-waveform knot a
+        # timestep early/late.  Use the exact same indexed grid as
+        # simulate_waveform for 1.5D, retaining adaptive physical time for 0.5D.
+        t_sample = t_i if is_zero_d else i.astype(jnp.float32) * base_sim.dt
+        mt, at = apply_waveform_controls(base_machine, base_actuator, waveform, t_sample)
         if is_zero_d:
             state_next, dt_step = zero_d_step_with_dt(state_i, mt, at, base_sim)
+            cache_next = cache_i
         else:
-            state_next = step(state_i, mt, at, base_sim)
+            if use_cache:
+                state_next, cache_next = step_cached(state_i, cache_i, i, mt, at, base_sim)
+            else:
+                state_next = step(state_i, mt, at, base_sim)
+                cache_next = cache_i
             dt_step = jnp.asarray(base_sim.dt, dtype=jnp.float32)
 
         if needs_step_metrics:
@@ -1009,17 +1049,18 @@ def waveform_objective_from_z(
             last_Q_next = last_Q_i
         return (
             state_next,
-            t_i + dt_step,
+            cache_next,
+            t_sample + dt_step,
             P_fus_int_next,
             P_aux_int_next,
             constraint_penalty_int_next,
             last_Q_next,
-            t_i,
+            t_sample,
         ), None
 
-    init_carry = (state, t0, zero, zero, zero, zero, t0)
+    init_carry = (state, cache, t0, zero, zero, zero, zero, t0)
     final_carry, _ = jax.lax.scan(body, init_carry, jnp.arange(int(base_sim.n_steps)))
-    state, t, P_fus_int, P_aux_int, constraint_penalty_int, last_Q, last_sample_t = final_carry
+    state, _cache_final, t, P_fus_int, P_aux_int, constraint_penalty_int, last_Q, last_sample_t = final_carry
 
     mf, af = apply_waveform_controls(base_machine, base_actuator, waveform, last_sample_t)
     metrics = dict(differentiable_metrics_ad_clean(state, mf, af, base_sim))

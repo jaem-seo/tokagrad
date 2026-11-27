@@ -652,8 +652,10 @@ def martin_lh_threshold_power_MW(nbar20, machine, sim):
     Reference: [Y. R. Martin et al., J. Phys.: Conf. Ser. 123, 012033 (2008)].
 
     P_LH = 0.0488 n20^0.717 B_T^0.803 S^0.941
-    where n20 is line-/volume-averaged density in 1e20 m^-3, B_T in T,
+    The published n20 is line-averaged density in 1e20 m^-3, B_T in T,
     and S is plasma surface area in m^2.
+    Callers select the density convention via density_average_basis; legacy
+    configurations retain the historical volume-average approximation.
     """
     S = martin_lh_surface_area(machine)
     return sim.martin_lh_coeff * (
@@ -671,9 +673,11 @@ def delabie_lh_threshold_power_MW(nbar20, machine, sim):
     doi:10.1088/1741-4326/ae39f2].
     
     P_LH = 0.0441 n20^1.08 B_T^0.580 (2/M_eff^0.975) D S
-    where n20 is line-/volume-averaged density in 1e20 m^-3, B_T in T,
+    The published n20 is line-averaged density in 1e20 m^-3, B_T in T,
     S is plasma surface area in m^2, 
     and D is divertor configuration (1 for HT-like, 1.93 for VT-like).
+    Callers select the density convention via density_average_basis; legacy
+    configurations retain the historical volume-average approximation.
     """
     S = martin_lh_surface_area(machine)
     return sim.delabie_lh_coeff * (

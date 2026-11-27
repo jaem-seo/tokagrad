@@ -1,0 +1,47 @@
+{
+  "description": "Fixed-actuator ITER-like time evolution using the bundled ITERbaseline.eqdsk.",
+  "machine": {
+    "R0": 6.2,
+    "a": 2.0,
+    "Bt": 5.3,
+    "Ip_MA": 15.0,
+    "kappa": 1.0,
+    "delta": 0.0,
+    "Zeff": 1.0,
+    "plasma_species": "DT",
+    "impurity_Z": 74.0
+  },
+  "actuator": {
+    "P_aux_MW": 20.0,
+    "heat_center": 0.2,
+    "heat_width": 0.3,
+    "f_e_heat": 0.6,
+    "aux_partition_model": "fixed",
+    "cd_efficiency_20": 0.3,
+    "greenwald_fraction_target": 0.4,
+    "greenwald_edge_density_fraction": 0.2
+  },
+  "simulation": {
+    "nr": 32,
+    "ntheta": 32,
+    "dt": 0.001,
+    "end_time_s": 1.0,
+    "equilibrium_model": "reduced_fixed_boundary",
+    "shafranov_shift_max": 0.0,
+    "reduced_geometry_metrics": true,
+    "torax_circular_psi_geometry": true,
+    "current_evolution_model": "psi_diffusion",
+    "resistivity_multiplier": 100.0,
+    "density_evolution_model": "diffusive",
+    "transport_model": "bohm_gyrobohm",
+    "neoclassical_chi_scale": 0.0,
+    "neoclassical_D_scale": 0.0,
+    "bootstrap_multiplier": 0.0,
+    "pedestal_model": "none",
+    "initial_beta_N_target": 0.5,
+    "initial_profile_model": "parabolic",
+    "initial_current_profile_model": "total_current_shape",
+    "line_radiation_scale": 0.0,
+    "alpha_partition_model": "mikkelsen"
+  }
+}

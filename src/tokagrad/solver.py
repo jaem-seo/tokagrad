@@ -23,7 +23,8 @@ from .current import psi_inductive_update, current_components_from_state, total_
 from .equilibrium import solve_fixed_boundary_equilibrium
 from .pedestal import pedestal_sources, project_pedestal_alpha, martin_lh_threshold_power_MW, delabie_lh_threshold_power_MW, lh_transition_gate, pedestal_target_profiles, pedestal_cached_targets, pedestal_sources_from_cached_targets, project_pedestal_alpha_from_cached_targets
 from .waveforms import apply_waveform_controls
-from .density import greenwald_density_1e20, target_nbar20, target_edge_ne20
+from .density import greenwald_density_1e20, target_nbar20, target_edge_ne20, line_average_profile, resolve_density_average_basis
+from .lh_power import lh_effective_power_MW, update_thermal_energy_rate
 
 
 
@@ -524,25 +525,22 @@ def pedestal_lh_gate_from_heating(rho, state, machine, actuator, sim, heat_diag,
     """Compute L-H pedestal gate from heating diagnostics.
 
     If equilibrium geometry is available, pass ``dV_drho=eq.dV_drho`` so the
-    threshold power basis and line-averaged density use the same cell-volume
-    weights as diagnostics.  Note that ``dV_drho`` is V'(rho), so it must be
-    converted to finite-volume shell volumes before integrating MW/m^3 profiles.
+    heating powers and volume-averaged density use the same cell-volume weights
+    as diagnostics.  ``density_average_basis="line"`` instead selects the radial
+    line-average approximation for the threshold density only.  Note that
+    ``dV_drho`` is V'(rho), so it must be converted to finite-volume shell volumes
+    before integrating MW/m^3 profiles, regardless of the density basis.
     """
     P_aux = _integrate_power_profile(rho, heat_diag["Paux_e"] + heat_diag["Paux_i"], machine, dV_drho=dV_drho)
     P_ohm = _integrate_power_profile(rho, heat_diag["Pohm_e"], machine, dV_drho=dV_drho)
     P_alpha = _integrate_power_profile(rho, heat_diag["Palpha_e"] + heat_diag["Palpha_i"], machine, dV_drho=dV_drho)
     P_rad = _integrate_power_profile(rho, heat_diag["Prad_e"], machine, dV_drho=dV_drho)
     P_abs = P_aux + P_ohm + P_alpha
-    if sim.pedestal_lh_power_basis == "absorbed_heating":
-        P_eff = P_abs
-    elif sim.pedestal_lh_power_basis == "net_separatrix":
-        P_eff = jnp.maximum(P_abs - P_rad, 0.0)
+    P_eff = lh_effective_power_MW(P_abs, P_rad, sim, state.dWth_dt_MW)
+    if resolve_density_average_basis(sim) == "line":
+        nbar20 = line_average_profile(state.ne20, rho)
     else:
-        raise ValueError(
-            f"Unknown pedestal_lh_power_basis={sim.pedestal_lh_power_basis!r}. "
-            'Use "net_separatrix" or "absorbed_heating".'
-        )
-    nbar20 = volume_average_profile(state.ne20, _cell_volume_weights_for_integral(rho, machine, dV_drho=dV_drho))
+        nbar20 = volume_average_profile(state.ne20, _cell_volume_weights_for_integral(rho, machine, dV_drho=dV_drho))
     if sim.pedestal_lh_threshold_model == "delabie":
         P_LH = delabie_lh_threshold_power_MW(nbar20, machine, sim)
     else:
@@ -555,30 +553,24 @@ def pedestal_lh_gate_from_heating(rho, state, machine, actuator, sim, heat_diag,
 def volume_average_profile(y, dV_drho):
     return jnp.sum(y * dV_drho) / (jnp.sum(dV_drho) + 1e-12)
 
-def line_average_profile(y, rho):
-    """Center-chord radial line average, int_0^1 y(rho) d rho."""
-    rho_f = infer_rho_faces(rho)
-    drho = rho_f[1:] - rho_f[:-1]
-    return jnp.sum(y * drho) / (jnp.sum(drho) + 1.0e-12)
-
 def greenwald_feedback_average_profile(y, rho, dV_drho, sim):
     """Density average used by Greenwald feedback controller."""
-    basis = str(getattr(sim, "greenwald_feedback_average_basis", "volume")).lower()
-    if basis in ("volume", "vol", "volume_average", "volume-averaged"):
-        return volume_average_profile(y, dV_drho)
-    if basis in ("line", "line_average", "line-averaged", "chord", "chord_average"):
+    basis = resolve_density_average_basis(sim, greenwald=True)
+    if basis == "line":
         return line_average_profile(y, rho)
-    raise ValueError(
-        f"Unknown greenwald_feedback_average_basis={basis!r}. "
-        'Use "volume" or "line".'
-    )
+    if str(getattr(sim, "density_average_basis", "legacy")).lower() == "legacy":
+        # Preserve the historical V' weighting exactly for existing inputs.
+        # On a nonuniform grid, explicit "volume" instead uses V' * delta-rho.
+        return volume_average_profile(y, dV_drho)
+    return volume_average_profile(y, volume_element_from_dV_drho(rho, dV_drho))
 
 def greenwald_target_density_1e20(machine, actuator_or_sim, sim=None):
     """Target density scalar from the requested Greenwald fraction.
 
     The scalar target is f_G*n_G; the controller decides whether this target is
     applied to a volume- or line-averaged density through
-    ``greenwald_feedback_average_basis``.
+    ``density_average_basis`` (or the old ``greenwald_feedback_average_basis``
+    for feedback when the new option is left at "legacy").
     """
     if sim is None:
         # Backward-compatible call: greenwald_target_density_1e20(machine, actuator, sim)
@@ -623,23 +615,18 @@ def rescale_initial_density_to_greenwald(rho, machine, actuator, sim, dV_drho, m
 
         n_e(rho) = C n_e,initial(rho),
 
-    with C chosen so the volume-average density equals
+    with C chosen so the configured average density equals
     actuator.greenwald_fraction_target * n_G.  The profile shape is therefore exactly
     inherited from the selected initial_profile_model up to the optional safety
     ceiling/floor.
     """
     _Te0, _Ti0, ne0, _psi0, _psi_edge0 = make_initial_profiles(rho, actuator, machine, sim)
     shape = jnp.maximum(ne0, 1.0e-8)
-    # Match the app/diagnostic Greenwald fraction definition, which uses an
-    # axis-augmented volume integral.  The dV_drho argument is kept for API
-    # compatibility with the diffusion closures, but the direct shape-rescale
-    # mode intentionally targets the user-facing volume average.
-    _, shape_aug = axis_augmented_profile(rho, shape)
-    if dV_drho is None:
-        dV_aug = axis_augmented_volume_element(rho, machine)
+    if resolve_density_average_basis(sim) == "line":
+        nbar_shape = line_average_profile(shape, rho)
     else:
-        dV_aug = axis_augmented_volume_element_from_dV_drho(rho, dV_drho)
-    nbar_shape = jnp.sum(shape_aug * dV_aug) / (jnp.sum(dV_aug) + 1.0e-12)
+        # Preserve the original diagnostic axis-augmented volume convention.
+        nbar_shape = _volume_average_axis_augmented_shape(rho, shape, machine, dV_drho=dV_drho)
     target = greenwald_target_density_1e20(machine, actuator, sim)
     scaled = shape * (target / (nbar_shape + 1.0e-12))
     return maybe_clip(scaled, 1.0e-4, max_ne, sim)
@@ -657,10 +644,13 @@ def _volume_average_axis_augmented_shape(rho, shape, machine, dV_drho=None):
 def _rescale_shape_with_fixed_edge_to_greenwald(rho, base_shape, edge_tgt, target, machine, sim, max_ne=5.0, dV_drho=None):
     """Scale a dimensionless/physical density shape to match edge and f_G."""
     # Only the excess above the chosen edge value is scaled.  This keeps the
-    # separatrix density tied to greenwald_edge_density_fraction while the volume
-    # average is exactly matched in the user-facing axis-augmented convention.
+    # separatrix density tied to greenwald_edge_density_fraction while matching
+    # the selected average.  Volume mode retains the axis-augmented convention.
     excess = jnp.maximum(base_shape - edge_tgt, 0.0)
-    avg_excess = _volume_average_axis_augmented_shape(rho, excess, machine, dV_drho=dV_drho)
+    if resolve_density_average_basis(sim) == "line":
+        avg_excess = line_average_profile(excess, rho)
+    else:
+        avg_excess = _volume_average_axis_augmented_shape(rho, excess, machine, dV_drho=dV_drho)
     amp = jnp.maximum((target - edge_tgt) / (avg_excess + 1.0e-12), 0.0)
     out = edge_tgt + amp * excess
     return maybe_clip(out, 1.0e-4, max_ne, sim)
@@ -708,8 +698,9 @@ def rescale_tanh_density_to_greenwald(rho, state, machine, actuator, sim, dV_drh
       pedestal-top location = 1 - pedestal_width
 
     If alpha-critical or EPED1-NN provides a pedestal width, that width moves the
-    tanh transition.  The profile is then rescaled so the axis-augmented volume
-    average equals greenwald_fraction_target * n_G.
+    tanh transition.  The profile is then rescaled so the selected density
+    average equals greenwald_fraction_target * n_G.  Legacy mode retains the
+    original axis-augmented volume average.
     """
     target = greenwald_target_density_1e20(machine, actuator, sim)
     edge_frac = getattr(actuator, "greenwald_edge_density_fraction", 0.25)
@@ -877,6 +868,9 @@ def apply_density_model_after_update(ne_candidate, state, rho, Dn, ne_source, eq
         init = initial_state(machine, actuator, sim)
         return init.ne20
 
+    if model == "fixed_profile":
+        return state.ne20
+
     if density_model_uses_initial_shape_rescale(sim):
         return rescale_initial_density_to_greenwald(
             rho, machine, actuator, sim, eq.dV_drho, max_ne=5.0
@@ -923,7 +917,7 @@ def apply_density_model_after_update(ne_candidate, state, rho, Dn, ne_source, eq
 
     raise ValueError(
         f"Unknown density_evolution_model={model!r}. "
-        'Use "diffusive", "fixed_initial", "reflective", "greenwald_feedback", '
+        'Use "diffusive", "fixed_initial", "fixed_profile", "reflective", "greenwald_feedback", '
         '"greenwald_rescale_initial_shape", or "greenwald_rescale_tanh".'
     )
 
@@ -1223,6 +1217,7 @@ def explicit_step(state: PlasmaState, machine, actuator, sim):
     )
     dV = eq.dV_drho
     direct_density_rescale = density_model_uses_direct_rescale(sim)
+    fixed_density_profile = getattr(sim, "density_evolution_model", "diffusive") == "fixed_profile"
     if getattr(sim, "transport_mode", "diffusive") == "flux":
         Qe_f, Qi_f, Gam_f = transport_fluxes(rho, state.Te, state.Ti, state.ne20, eq.q, machine, sim, eq=eq)
         dTe_tr = limit_transport_rate(
@@ -1237,7 +1232,7 @@ def explicit_step(state: PlasmaState, machine, actuator, sim):
         )
         dTe = dTe_tr + Te_source
         dTi = dTi_tr + Ti_source
-        if direct_density_rescale:
+        if direct_density_rescale or fixed_density_profile:
             dne = jnp.zeros_like(state.ne20)
         else:
             dne_tr = limit_transport_rate(
@@ -1249,14 +1244,16 @@ def explicit_step(state: PlasmaState, machine, actuator, sim):
     else:
         dTe = finite_volume_diffusion(state.Te, chi_e, rho, machine.a, actuator.edge_Te_keV, dV_drho=dV) + Te_source
         dTi = finite_volume_diffusion(state.Ti, chi_i, rho, machine.a, actuator.edge_Ti_keV, dV_drho=dV) + Ti_source
-        if direct_density_rescale:
+        if direct_density_rescale or fixed_density_profile:
             dne = jnp.zeros_like(state.ne20)
         else:
             dne = finite_volume_diffusion(state.ne20, Dn, rho, machine.a, target_edge_ne20(machine, actuator, sim), dV_drho=dV) + ne_source
 
     Te = jnp.clip(state.Te + sim.dt * dTe, actuator.edge_Te_keV, 80.0)
     Ti = jnp.clip(state.Ti + sim.dt * dTi, actuator.edge_Ti_keV, 80.0)
-    if direct_density_rescale:
+    if fixed_density_profile:
+        ne_candidate = state.ne20
+    elif direct_density_rescale:
         ne_candidate = rescale_density_model_to_greenwald(rho, state, machine, actuator, sim, eq, max_ne=5.0)
     else:
         ne_candidate = jnp.clip(state.ne20 + sim.dt * dne, target_edge_ne20(machine, actuator, sim), 5.0)
@@ -1269,7 +1266,7 @@ def explicit_step(state: PlasmaState, machine, actuator, sim):
     from .diagnostics import beta_normalized_total
     _ped_tmp = PlasmaState(
         Te, Ti, ne20, state.psi_ind, state.psi_edge,
-        state.Phi_b_prev, state.dV_drho_prev,
+        state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
     )
     beta_proxy_step = beta_normalized_total(_ped_tmp, machine, actuator, sim)
     Te, Ti, ne20 = project_pedestal_alpha(
@@ -1278,20 +1275,23 @@ def explicit_step(state: PlasmaState, machine, actuator, sim):
 
     Te, Ti = apply_temperature_freeze_if_requested(Te, Ti, machine, actuator, sim)
     eq_for_current = eq
-    if getattr(sim, "density_evolution_model", "diffusive") == "fixed_initial":
+    if fixed_density_profile:
+        ne20 = state.ne20
+    elif getattr(sim, "density_evolution_model", "diffusive") == "fixed_initial":
         ne20 = initial_state(machine, actuator, sim).ne20
     elif density_model_uses_direct_rescale(sim):
         tmp_density = PlasmaState(
             Te, Ti, ne20, state.psi_ind, state.psi_edge,
-            state.Phi_b_prev, state.dV_drho_prev,
+            state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
         )
         eq_for_current = solve_fixed_boundary_equilibrium(tmp_density, machine, actuator, sim)
         ne20 = rescale_density_model_to_greenwald(rho, tmp_density, machine, actuator, sim, eq_for_current, max_ne=5.0)
     psi_ind, psi_edge = psi_inductive_update(rho, state, Te, Ti, ne20, machine, actuator, sim, eq=eq_for_current)
-    return PlasmaState(
+    new_state = PlasmaState(
         Te, Ti, ne20, psi_ind, psi_edge,
         eq_for_current.Phi_b, eq_for_current.dV_drho,
     )
+    return update_thermal_energy_rate(state, new_state, machine, sim, sim.dt)
 
 
 def _pack_profiles(state: PlasmaState):
@@ -1308,16 +1308,18 @@ def _state_from_profile_vector(x, template: PlasmaState):
         template.psi_edge,
         template.Phi_b_prev,
         template.dV_drho_prev,
+        template.dWth_dt_MW,
     )
 
 
 def _clip_profile_state(state: PlasmaState, machine, actuator, sim):
     Te = maybe_clip(state.Te, actuator.edge_Te_keV, 80.0, sim)
     Ti = maybe_clip(state.Ti, actuator.edge_Ti_keV, 80.0, sim)
-    ne20 = maybe_clip(state.ne20, 1.0e-4, 5.0, sim)
+    fixed_density_profile = getattr(sim, "density_evolution_model", "diffusive") == "fixed_profile"
+    ne20 = state.ne20 if fixed_density_profile else maybe_clip(state.ne20, 1.0e-4, 5.0, sim)
     return PlasmaState(
         Te, Ti, ne20, state.psi_ind, state.psi_edge,
-        state.Phi_b_prev, state.dV_drho_prev,
+        state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
     )
 
 
@@ -1332,11 +1334,14 @@ def _blend_profile_states(a: PlasmaState, b: PlasmaState, alpha):
         a.psi_edge + alpha * (b.psi_edge - a.psi_edge),
         a.Phi_b_prev + alpha * (b.Phi_b_prev - a.Phi_b_prev),
         a.dV_drho_prev + alpha * (b.dV_drho_prev - a.dV_drho_prev),
+        a.dWth_dt_MW,  # Historical rate, not a nonlinear profile unknown.
     )
 
 
 def _refresh_current_for_profiles(old_state: PlasmaState, profile_state: PlasmaState, machine, actuator, sim):
     """Recompute the current/psi update after a nonlinear profile solve."""
+    if getattr(sim, "density_evolution_model", "diffusive") == "fixed_profile":
+        profile_state = profile_state._replace(ne20=old_state.ne20)
     rho, _, _ = make_grid_from_config(sim.nr, machine.a, sim)
     eq = solve_fixed_boundary_equilibrium(profile_state, machine, actuator, sim)
     psi_ind, psi_edge = psi_inductive_update(
@@ -1350,10 +1355,11 @@ def _refresh_current_for_profiles(old_state: PlasmaState, profile_state: PlasmaS
         sim,
         eq=eq,
     )
-    return PlasmaState(
+    new_state = PlasmaState(
         profile_state.Te, profile_state.Ti, profile_state.ne20,
         psi_ind, psi_edge, eq.Phi_b, eq.dV_drho,
     )
+    return update_thermal_energy_rate(old_state, new_state, machine, sim, sim.dt)
 
 
 def _implicit_profile_step_with_reference(
@@ -1372,6 +1378,14 @@ def _implicit_profile_step_with_reference(
     to the ordinary semi-implicit step.  Repeating this map as a fixed-point
     iteration gives a practical full-implicit/Picard solve.
     """
+    fixed_density_profile = getattr(sim, "density_evolution_model", "diffusive") == "fixed_profile"
+    if fixed_density_profile:
+        # Density is prescribed data, not a nonlinear unknown.  Keep even
+        # intermediate Newton/Picard coefficient evaluations on that profile.
+        reference_state = reference_state._replace(ne20=state.ne20)
+    # Predictor/Picard/Newton candidates must not invent extra physical time
+    # intervals or change the previously accepted storage-rate estimate.
+    reference_state = reference_state._replace(dWth_dt_MW=state.dWth_dt_MW)
     rho, _, _ = make_grid_from_config(sim.nr, machine.a, sim)
 
     eq = solve_fixed_boundary_equilibrium(reference_state, machine, actuator, sim)
@@ -1423,7 +1437,9 @@ def _implicit_profile_step_with_reference(
     # Advance density first because the heat equation evolves
     # V'^(5/3)*n*T, not T alone.  The updated density therefore belongs in the
     # end-of-step transient coefficient of both heat equations.
-    if density_model_uses_direct_rescale(sim):
+    if fixed_density_profile:
+        ne_candidate = state.ne20
+    elif density_model_uses_direct_rescale(sim):
         ne_candidate = rescale_density_model_to_greenwald(rho, reference_state, machine, actuator, sim, eq, max_ne=5.0)
     else:
         V_e = particle_convection_profile(rho, sim, machine=machine, actuator=actuator, state=reference_state, eq=eq)
@@ -1477,14 +1493,15 @@ def _implicit_profile_step_with_reference(
 
     profile_state = PlasmaState(
         Te, Ti, ne20, state.psi_ind, state.psi_edge,
-        state.Phi_b_prev, state.dV_drho_prev,
+        state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
     )
     eq_for_current = eq
-    if getattr(sim, "density_evolution_model", "diffusive") == "fixed_initial":
-        ne20 = initial_state(machine, actuator, sim).ne20
+    density_model = getattr(sim, "density_evolution_model", "diffusive")
+    if density_model in ("fixed_initial", "fixed_profile"):
+        ne20 = state.ne20 if fixed_density_profile else initial_state(machine, actuator, sim).ne20
         profile_state = PlasmaState(
             Te, Ti, ne20, state.psi_ind, state.psi_edge,
-            state.Phi_b_prev, state.dV_drho_prev,
+            state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
         )
     elif density_model_uses_direct_rescale(sim):
         # Preserve the old behavior where the density rescale can use geometry
@@ -1493,7 +1510,7 @@ def _implicit_profile_step_with_reference(
         ne20 = rescale_density_model_to_greenwald(rho, profile_state, machine, actuator, sim, eq_for_current, max_ne=5.0)
         profile_state = PlasmaState(
             Te, Ti, ne20, state.psi_ind, state.psi_edge,
-            state.Phi_b_prev, state.dV_drho_prev,
+            state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
         )
 
     if not update_current:
@@ -1510,7 +1527,8 @@ def _implicit_profile_step_with_reference(
 
 def semi_implicit_step(state: PlasmaState, machine, actuator, sim):
     """Mainline time step: semi-implicit diffusive transport plus explicit nonlinear coefficients."""
-    return _implicit_profile_step_with_reference(state, state, machine, actuator, sim, update_current=True)
+    new_state = _implicit_profile_step_with_reference(state, state, machine, actuator, sim, update_current=True)
+    return update_thermal_energy_rate(state, new_state, machine, sim, sim.dt)
 
 
 def full_implicit_picard_step(state: PlasmaState, machine, actuator, sim):
@@ -1617,7 +1635,9 @@ def semi_implicit_step_cached(state: PlasmaState, cache: StepCache, i, machine, 
 
     # Density supplies the new-time transient coefficient C=V'^(5/3)*n in
     # the heat solve, so update it before Te and Ti.
-    if density_model_uses_direct_rescale(sim):
+    if getattr(sim, "density_evolution_model", "diffusive") == "fixed_profile":
+        ne_candidate = state.ne20
+    elif density_model_uses_direct_rescale(sim):
         ne_candidate = rescale_density_model_to_greenwald(rho, state, machine, actuator, sim, eq, max_ne=5.0)
     else:
         V_e = particle_convection_profile(rho, sim, machine=machine, actuator=actuator, state=state, eq=eq)
@@ -1681,14 +1701,16 @@ def semi_implicit_step_cached(state: PlasmaState, cache: StepCache, i, machine, 
 
     Te, Ti = apply_temperature_freeze_if_requested(Te, Ti, machine, actuator, sim)
     eq_for_current = eq
-    if getattr(sim, "density_evolution_model", "diffusive") == "fixed_initial":
+    if getattr(sim, "density_evolution_model", "diffusive") == "fixed_profile":
+        ne20 = state.ne20
+    elif getattr(sim, "density_evolution_model", "diffusive") == "fixed_initial":
         ne20 = initial_state(machine, actuator, sim).ne20
     elif density_model_uses_direct_rescale(sim):
         # Respect the equilibrium cadence: use the cached equilibrium for the
         # density rescale unless the equilibrium cache is refreshed this step.
         tmp_density = PlasmaState(
             Te, Ti, ne20, state.psi_ind, state.psi_edge,
-            state.Phi_b_prev, state.dV_drho_prev,
+            state.Phi_b_prev, state.dV_drho_prev, state.dWth_dt_MW,
         )
         eq_for_current = jax.lax.cond(
             _refresh_mask(i, _skip_period(sim, "equilibrium_skip_steps")),
@@ -1703,6 +1725,7 @@ def semi_implicit_step_cached(state: PlasmaState, cache: StepCache, i, machine, 
         Te, Ti, ne20, psi_ind, psi_edge,
         eq_for_current.Phi_b, eq_for_current.dV_drho,
     )
+    new_state = update_thermal_energy_rate(state, new_state, machine, sim, sim.dt)
     return new_state, cache
 
 
@@ -1758,13 +1781,13 @@ def _ensure_state_psi_grid(state: PlasmaState, machine, actuator, sim):
     )
     normalized = PlasmaState(
         state.Te, state.Ti, state.ne20, psi, state.psi_edge,
-        state.Phi_b_prev, dV_prev,
+        state.Phi_b_prev, dV_prev, state.dWth_dt_MW,
     )
     if dV_prev.ndim != 1 or dV_prev.shape != rho.shape:
         eq = solve_fixed_boundary_equilibrium(normalized, machine, actuator, sim)
         normalized = PlasmaState(
             state.Te, state.Ti, state.ne20, psi, state.psi_edge,
-            eq.Phi_b, eq.dV_drho,
+            eq.Phi_b, eq.dV_drho, state.dWth_dt_MW,
         )
     return normalized
 
@@ -1979,6 +2002,10 @@ def simulate_waveform(machine, actuator, sim, waveform, state0=None):
                 "heat_center": at.heat_center,
                 "heat_width": at.heat_width,
             }
+            if sim.pedestal_lh_power_basis == "net_separatrix_dwdt":
+                # Actual cached gate used over this step, distinct from a
+                # diagnostic recomputed on its post-step state.
+                sample["lh_gate_applied"] = new_cache.lh_gate
             return (new_state, new_cache), sample
 
         (final_state, _cache_final), hist = jax.lax.scan(body, (state0, cache0), jnp.arange(sim.n_steps))

@@ -183,20 +183,31 @@ DEFAULT_CONTROL_BOUNDS = {
 }
 
 
-def control_bounds_arrays(bounds=DEFAULT_CONTROL_BOUNDS, names=CONTROL_NAMES):
-    lo = jnp.asarray([bounds[n][0] for n in names], dtype=jnp.float32)
-    hi = jnp.asarray([bounds[n][1] for n in names], dtype=jnp.float32)
+def _floating_control_array(value):
+    """Preserve explicitly selected precision; integer inputs use JAX's default float."""
+    array = jnp.asarray(value)
+    if not jnp.issubdtype(array.dtype, jnp.floating):
+        array = array.astype(jnp.asarray(0.0).dtype)
+    return array
+
+
+def control_bounds_arrays(bounds=DEFAULT_CONTROL_BOUNDS, names=CONTROL_NAMES, dtype=None):
+    dtype = jnp.asarray(0.0).dtype if dtype is None else dtype
+    lo = jnp.asarray([bounds[n][0] for n in names], dtype=dtype)
+    hi = jnp.asarray([bounds[n][1] for n in names], dtype=dtype)
     return lo, hi
 
 
 def controls_from_unconstrained(z, bounds=DEFAULT_CONTROL_BOUNDS, names=CONTROL_NAMES):
-    lo, hi = control_bounds_arrays(bounds, names)
-    return sigmoid_bounded(jnp.asarray(z, dtype=jnp.float32), lo, hi)
+    z = _floating_control_array(z)
+    lo, hi = control_bounds_arrays(bounds, names, dtype=z.dtype)
+    return sigmoid_bounded(z, lo, hi)
 
 
 def unconstrained_from_controls(x_phys, bounds=DEFAULT_CONTROL_BOUNDS, names=CONTROL_NAMES):
-    lo, hi = control_bounds_arrays(bounds, names)
-    return logit_from_bounded(jnp.asarray(x_phys, dtype=jnp.float32), lo, hi)
+    x_phys = _floating_control_array(x_phys)
+    lo, hi = control_bounds_arrays(bounds, names, dtype=x_phys.dtype)
+    return logit_from_bounded(x_phys, lo, hi)
 
 
 def apply_control_vector(
